@@ -1,0 +1,2427 @@
+-- HUB 7W7 | V2 (by nicole): bloco, coloca, cubo, janela, texturas, corredor, bola com entrada, martelo dourado, puxar e combate
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+
+local player = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+if env.ConstrutorLimpar then pcall(env.ConstrutorLimpar) end
+if _G.HubTestLimpar then pcall(_G.HubTestLimpar) end
+
+local CIMA = Vector3.new(0, 1, 0)
+local LARGURA, ESPESSURA = 2, 0.5 -- mesmo tamanho da madeira do jogo
+local comprimento, velocidade = 15, 5
+local blocoLigado, colocaLigado, paralisado = false, false, false
+local semCd = false
+local rodada = 0
+-- aba Inabitavel: construir no ar. altura = studs acima dos seus pes
+local ar = {ligado = false, altura = 10, pilha = 0}
+local obra = nil -- construcao em andamento
+local cdAuto = function() end -- definida no martelo dourado
+local MINIMO = 1.1 -- o jogo recusa madeira com 1 stud ou menos
+
+local bloco, contorno = nil, nil
+local centro, lado, frente, refY = nil, nil, nil, 0
+local base, alvoA, alvoB = nil, nil, nil
+local valido = false
+local conexao = nil
+local gui, status = nil, nil
+
+local ITENS_VERDES = {
+	"Food",
+	"Medkit",
+	"Bat",
+	"Crowbar",
+	"Bullets",
+	"Hammer",
+	"GPS",
+	"Shells",
+	"Shotgun",
+	"Lantern",
+	"Handgun",
+	"Money",
+	"Soda"
+}
+
+local modoTP = true
+local distanciaMinima = 20
+
+-- ========= COMBATE (ANIMACAO, AUTO ATTACK E HITBOX) =========
+local SPEED_MULTIPLIER = 8
+local AUTO_ATTACK_DELAY = 0.05
+local HITBOX_SIZE = 60
+local UPDATE_INTERVAL = 0.1
+
+local animEnabled = false
+local autoEnabled = false
+local hitboxEnabled = false
+local autoRunning = false
+
+local toolCache = nil
+local lastToolCheck = 0
+local lastHitboxUpdate = 0
+local originalSizes = {}
+
+local params = RaycastParams.new()
+params.FilterType = Enum.RaycastFilterType.Exclude
+
+local function aviso(texto)
+	if status and status.Text ~= texto then status.Text = texto end
+end
+
+local function ferramenta()
+	local char = player.Character
+	if not char then return nil end
+	for _, t in ipairs(char:GetChildren()) do
+		if t:IsA("Tool") and t:FindFirstChild("BuildPlank") then return t end
+	end
+	return nil
+end
+
+local function limite()
+	local t = ferramenta()
+	local m = t and t:FindFirstChild("MaxSize")
+	return (m and m.Value or 20) - 1.05
+end
+
+local function tamanho()
+	return comprimento
+end
+
+local function partir(lista, a, b, normal, onda, camada, maximo, emFila)
+	local comp = (b - a).Magnitude
+	if comp < 0.05 then return end
+	if comp < MINIMO then
+		local meio, metade = (a + b) / 2, (b - a).Unit * (MINIMO / 2)
+		a, b = meio - metade, meio + metade
+	end
+	local n = math.max(1, math.ceil((b - a).Magnitude / maximo - 0.001))
+	for j = 0, n - 1 do
+		local o = onda
+		if emFila then o = onda + j end
+		table.insert(lista, {a = a:Lerp(b, j / n), b = a:Lerp(b, (j + 1) / n),
+			n = normal, onda = o, camada = camada})
+	end
+end
+
+local function pontas(altura)
+	local meio = lado * (tamanho() / 2)
+	local c = Vector3.new(centro.X, altura or base, centro.Z)
+	return c - meio, c + meio
+end
+
+-- ========= TERRENO =========
+local function raio(pos, topo, ignorar, filtro)
+	filtro = filtro or params
+	for _ = 1, 6 do
+		local hit = workspace:Raycast(Vector3.new(pos.X, topo, pos.Z), Vector3.new(0, -200, 0), filtro)
+		if not hit then return nil end
+		local p = hit.Instance
+		local planks = workspace:FindFirstChild("Planks")
+		if p:IsA("Terrain") or (planks and p:IsDescendantOf(planks))
+			or (p.CanCollide and p.Transparency < 0.95) then
+			return hit.Position.Y, p
+		end
+		table.insert(ignorar, p)
+		filtro.FilterDescendantsInstances = ignorar
+	end
+	return nil
+end
+
+function ar.chao(pos)
+	local ignorar = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character then table.insert(ignorar, p.Character) end
+	end
+	for _, nome in ipairs({"GEFs", "Pickups", "Planks"}) do
+		local pasta = workspace:FindFirstChild(nome)
+		if pasta then table.insert(ignorar, pasta) end
+	end
+	params.FilterDescendantsInstances = ignorar
+	for _ = 1, 6 do
+		local _, peca = raio(pos, pos.Y, ignorar)
+		if not peca then break end
+		if peca.Anchored ~= false then return peca end
+		table.insert(ignorar, peca)
+		params.FilterDescendantsInstances = ignorar
+	end
+	return workspace:FindFirstChild("Baseplate") or workspace:FindFirstChildOfClass("Terrain")
+end
+
+local function lerTerreno()
+	if ar.ligado then
+		base = refY - 3 + ar.altura + ar.pilha
+		alvoA = ar.chao(Vector3.new(centro.X, refY, centro.Z))
+		alvoB = alvoA
+		return
+	end
+	local ignorar = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character then table.insert(ignorar, p.Character) end
+	end
+	for _, nome in ipairs({"GEFs", "Pickups"}) do
+		local pasta = workspace:FindFirstChild(nome)
+		if pasta then table.insert(ignorar, pasta) end
+	end
+	params.FilterDescendantsInstances = ignorar
+
+	local tam = tamanho()
+	local topo = refY + 6
+	if (paralisado or colocaLigado) and base then topo = math.max(topo, base + 4) end
+
+	local passos = math.max(2, math.min(math.ceil(tam / 2.5), 24))
+	local maior, pecaMaior = nil, nil
+	for i = 0, passos do
+		local ao = -tam / 2 + tam * i / passos
+		for j = -1, 1 do
+			local y, p = raio(centro + lado * ao + frente * (j * 0.9), topo, ignorar)
+			if y and (not maior or y > maior) then maior, pecaMaior = y, p end
+		end
+	end
+	if not maior then return end
+	base = maior
+
+	local _, pa = raio(centro - lado * (tam / 2 - 0.1), topo, ignorar)
+	local _, pb = raio(centro + lado * (tam / 2 - 0.1), topo, ignorar)
+	alvoA, alvoB = pa or pecaMaior, pb or pecaMaior
+end
+
+local function checar()
+	if not alvoA or not alvoB or (base < 0 and not ar.ligado) then return false end
+	if CollectionService:HasTag(alvoA, "NoPlanks") or CollectionService:HasTag(alvoB, "NoPlanks") then
+		return false
+	end
+	local planks = workspace:FindFirstChild("Planks")
+	local lista = {}
+	if planks then table.insert(lista, planks) end
+	local predios = workspace:FindFirstChild("Buildings")
+	if predios then table.insert(lista, predios) end
+	local filtro = OverlapParams.new()
+	filtro.FilterType = Enum.RaycastFilterType.Include
+	filtro.FilterDescendantsInstances = lista
+	local porta, madeira = false, false
+	local caixa = Vector3.new(LARGURA, ESPESSURA, math.max(tamanho() - 1, 1))
+	for _, p in ipairs(workspace:GetPartBoundsInBox(bloco.CFrame, caixa, filtro)) do
+		if p.Name == "Door" or p.Name == "WindowFrame" or p.Parent.Name == "DoorFrame" then
+			porta = true
+		elseif p.Parent == planks then
+			madeira = true
+		end
+	end
+	return not (porta and madeira)
+end
+
+-- ========= BLOCO =========
+local function criarBloco()
+	if bloco then bloco:Destroy() end
+	bloco = Instance.new("Part")
+	bloco.Name = "BlocoGuia"
+	bloco.Anchored = true
+	bloco.CanCollide = false
+	bloco.CanTouch = false
+	bloco.CanQuery = false
+	bloco.CastShadow = false
+	bloco.Transparency = 0.5
+	bloco.Parent = workspace
+
+	contorno = Instance.new("BoxHandleAdornment")
+	contorno.Adornee = bloco
+	contorno.AlwaysOnTop = true
+	contorno.ZIndex = 5
+	contorno.Transparency = 0.7
+	contorno.Parent = bloco
+end
+
+local function seguirOlhar()
+	local camera = workspace.CurrentCamera
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local look = camera.CFrame.LookVector
+	local plano = Vector3.new(look.X, 0, look.Z)
+	if plano.Magnitude < 0.01 then return end
+	frente = plano.Unit
+	local dist = 20
+	if look.Y < -0.05 then
+		local t = (root.Position.Y - 3 - camera.CFrame.Position.Y) / look.Y
+		dist = (camera.CFrame.Position + look * t - root.Position):Dot(frente)
+	end
+	centro = root.Position + frente * math.clamp(dist, 6, 40)
+	lado = frente:Cross(CIMA).Unit
+	refY = root.Position.Y
+end
+
+local function desenhar()
+	if not base then return end
+	local a, b = pontas()
+	local meio = (a + b) / 2 + CIMA * (ESPESSURA / 2)
+	local tam = Vector3.new(LARGURA, ESPESSURA, tamanho())
+	bloco.Size = tam
+	contorno.Size = tam
+	bloco.CFrame = CFrame.lookAt(meio, meio + (b - a))
+	local cor = paralisado and Color3.fromRGB(60, 170, 255) or Color3.fromRGB(60, 230, 90)
+	if not valido then cor = Color3.fromRGB(255, 60, 60) end
+	bloco.Color = cor
+	contorno.Color3 = cor
+end
+
+local function atualizarTudo()
+	lerTerreno()
+	if base then
+		valido = checar()
+		desenhar()
+	end
+end
+
+-- ========= FUNCOES DE COMBATE =========
+local function getArmaCombate()
+	local character = player.Character
+	if not character then return nil end
+	local tool = character:FindFirstChildOfClass("Tool")
+	if tool and (tool.Name == "Bat" or tool.Name == "Crowbar") then
+		return tool
+	end
+	return nil
+end
+
+local function accelerateAnimationTool()
+	local character = player.Character
+	if not character then return end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return end
+	local animator = humanoid:FindFirstChildOfClass("Animator") or humanoid
+
+	for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+		local animName = track.Name:lower()
+		if animName == "rightkick" or string.find(animName, "kick") or string.find(animName, "swing") then
+			track:AdjustSpeed(SPEED_MULTIPLIER)
+		end
+	end
+end
+
+local function applyHitbox(tool)
+	if not tool then return end
+	for _, part in ipairs(tool:GetDescendants()) do
+		if part:IsA("BasePart") and not originalSizes[part] then
+			originalSizes[part] = part.Size
+			local orig = part.Size
+			part.Size = Vector3.new(
+				orig.X + HITBOX_SIZE,
+				orig.Y + HITBOX_SIZE,
+				orig.Z + HITBOX_SIZE
+			)
+			part.CanCollide = false
+			part.Transparency = 0.7
+			part.Material = Enum.Material.ForceField
+			part.Color = Color3.fromRGB(255, 0, 100)
+		end
+	end
+end
+
+local function restoreHitbox(tool)
+	if tool then
+		for _, part in ipairs(tool:GetDescendants()) do
+			if part:IsA("BasePart") and originalSizes[part] then
+				part.Size = originalSizes[part]
+				part.CanCollide = true
+				part.Transparency = 0
+				part.Material = Enum.Material.Plastic
+			end
+		end
+	else
+		for part, origSize in pairs(originalSizes) do
+			if part and part.Parent then
+				pcall(function()
+					part.Size = origSize
+					part.CanCollide = true
+					part.Transparency = 0
+					part.Material = Enum.Material.Plastic
+				end)
+			end
+		end
+	end
+	originalSizes = {}
+end
+
+local function autoAttackLoop()
+	while autoRunning do
+		local tool = getArmaCombate()
+		if tool then
+			if tool:FindFirstChild("Activated") then
+				pcall(function() tool.Activated:FireServer() end)
+			end
+			pcall(function() tool:Activate() end)
+		end
+		task.wait(AUTO_ATTACK_DELAY)
+	end
+end
+
+local tempo, parado, ultimaLeitura = 0, 0, ""
+conexao = RunService.Heartbeat:Connect(function(dt)
+	-- Combate: animacao e hitbox
+	if animEnabled or hitboxEnabled then
+		local now = os.clock()
+		if now - lastToolCheck >= UPDATE_INTERVAL then
+			lastToolCheck = now
+			toolCache = getArmaCombate()
+			if animEnabled and toolCache then
+				accelerateAnimationTool()
+			end
+		end
+		if hitboxEnabled and toolCache and now - lastHitboxUpdate >= 0.2 then
+			lastHitboxUpdate = now
+			applyHitbox(toolCache)
+		end
+	end
+
+	-- Bloco guia
+	if not blocoLigado then return end
+	if not bloco or bloco.Parent ~= workspace then criarBloco() ultimaLeitura = "" end
+	local travado = paralisado or (colocaLigado and (semCd or ar.ligado))
+	if not travado or not centro then seguirOlhar() end
+	if not centro then return end
+	tempo, parado = tempo + dt, parado + dt
+	if tempo >= 0.1 then
+		tempo = 0
+		local leitura = math.floor(centro.X * 2) .. " " .. math.floor(centro.Z * 2) .. " "
+			.. math.floor(lado.X * 50) .. " " .. math.floor(lado.Z * 50) .. " " .. comprimento
+			.. " " .. math.floor(refY) .. " " .. tostring(paralisado)
+			.. " " .. tostring(ar.ligado) .. " " .. ar.altura .. " " .. ar.pilha
+		if leitura ~= ultimaLeitura or parado >= 0.5 then
+			ultimaLeitura, parado = leitura, 0
+			atualizarTudo()
+		end
+	elseif not travado then
+		desenhar()
+	end
+end)
+
+-- ========= COLOCA =========
+local function ignorados()
+	local lista = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p.Character then table.insert(lista, p.Character) end
+	end
+	for _, nome in ipairs({"GEFs", "Pickups"}) do
+		local pasta = workspace:FindFirstChild(nome)
+		if pasta then table.insert(lista, pasta) end
+	end
+	return lista
+end
+
+local paramsApoio = RaycastParams.new()
+paramsApoio.FilterType = Enum.RaycastFilterType.Exclude
+
+local function pecaEmbaixo(pos, lista, pronto)
+	lista = lista or ignorados()
+	if not pronto then paramsApoio.FilterDescendantsInstances = lista end
+	return raio(pos, pos.Y, lista, paramsApoio)
+end
+
+local function apoio(ponta, outra, normal, reserva, ignorar)
+	local dir = (outra - ponta).Unit
+	local planks = workspace:FindFirstChild("Planks")
+	if normal.Y ~= 0 and planks then
+		local y, peca = pecaEmbaixo(ponta - dir * 0.25 + Vector3.new(0, 2, 0), ignorar, true)
+		if peca and y >= ponta.Y - 0.1 and peca:IsDescendantOf(planks) then return peca end
+	end
+	local q = ponta + dir * 0.25 + Vector3.new(0, 0.3, 0)
+	if normal.Y == 0 then q = q + normal * 0.25 end
+	local _, peca = pecaEmbaixo(q, ignorar, true)
+	return peca or reserva
+end
+
+local function enviarLote(lote, reserva, continuar, aoColocar, desistir)
+	local planks = workspace:FindFirstChild("Planks")
+	if not planks then return 0 end
+	local total, prontas, ultimaVez = #lote, 0, os.clock()
+	local maiorOrdem, ping = 0, 0.4
+
+	local mapa = {}
+	local function chave(x, y, z)
+		return x .. "," .. y .. "," .. z
+	end
+	local function casa(v)
+		return math.floor(v) + 0
+	end
+	for _, m in ipairs(lote) do
+		m.centro, m.feita, m.ordem = (m.a + m.b) / 2 + m.n * (ESPESSURA / 2), false, 0
+		local k = chave(casa(m.centro.X), casa(m.centro.Y), casa(m.centro.Z))
+		mapa[k] = mapa[k] or {}
+		table.insert(mapa[k], m)
+	end
+
+	local escuta = planks.ChildAdded:Connect(function(p)
+		task.defer(function()
+			if not p:IsA("BasePart") then return end
+			local pos = p.Position
+			local melhor, perto = nil, 0.4
+			for x = casa(pos.X - 0.4), casa(pos.X + 0.4) do
+				for y = casa(pos.Y - 0.4), casa(pos.Y + 0.4) do
+					for z = casa(pos.Z - 0.4), casa(pos.Z + 0.4) do
+						for _, m in ipairs(mapa[chave(x, y, z)] or {}) do
+							local d = (pos - m.centro).Magnitude
+							if not m.feita and d < perto then melhor, perto = m, d end
+						end
+					end
+				end
+			end
+			if melhor then
+				melhor.feita = true
+				prontas = prontas + 1
+				ultimaVez = os.clock()
+				if melhor.ordem > 0 then
+					maiorOrdem = math.max(maiorOrdem, melhor.ordem)
+					ping = ping * 0.9 + (ultimaVez - melhor.em) * 0.1
+				end
+				if aoColocar then aoColocar() end
+			end
+		end)
+	end)
+
+	local ok, erro = pcall(function()
+		local taxa, credito, dt = 500, 20, 1 / 60
+		local proxima, ordem = 1, 0
+		local esperando, cabeca = {}, 1
+		local reenviar, vez = {}, 1
+		local depois = {}
+		local camadaAtual = nil
+		local marco, mandadas, recusadas, reforco = os.clock(), 0, 0, os.clock()
+
+		local function recusada(m)
+			m.vezes = (m.vezes or 0) + 1
+			if m.vezes % 6 == 0 then
+				table.insert(depois, m)
+			else
+				table.insert(reenviar, m)
+			end
+		end
+
+		local function mandar(m, t, ignorar)
+			ordem = ordem + 1
+			m.ordem, m.em = ordem, os.clock()
+			local pa, pb
+			if m.fixo or ((m.vezes or 0) % 3 == 2 and reserva) then
+				pa, pb = reserva, reserva
+			else
+				pa = apoio(m.a, m.b, m.n, reserva, ignorar)
+				pb = apoio(m.b, m.a, m.n, reserva, ignorar)
+			end
+			t.BuildPlank:FireServer(m.a, m.b, pa, pb, m.n)
+			table.insert(esperando, {m = m, ordem = ordem})
+			mandadas = mandadas + 1
+		end
+
+		while prontas < total and continuar() do
+			local agora = os.clock()
+			local t = ferramenta()
+			if not t then
+				aviso("Pegue o martelo para continuar")
+				ultimaVez = agora
+			elseif agora - ultimaVez > (desistir or 30) then
+				break
+			end
+			while esperando[cabeca] do
+				local item = esperando[cabeca]
+				if item.m.feita or item.m.ordem ~= item.ordem then
+					cabeca = cabeca + 1
+				elseif maiorOrdem > item.ordem + 15 then
+					recusada(item.m)
+					recusadas = recusadas + 1
+					cabeca = cabeca + 1
+				else
+					break
+				end
+			end
+
+			local espera = prontas > 0 and math.max(0.7, ping * 2.5) or 2
+			if agora - ultimaVez > espera and agora - reforco > espera then
+				for i = cabeca, #esperando do
+					local item = esperando[i]
+					if not item.m.feita and item.m.ordem == item.ordem then
+						recusada(item.m)
+					end
+				end
+				cabeca, reforco = #esperando + 1, agora
+			end
+
+			if proxima > total and not reenviar[vez] and cabeca > #esperando and #depois > 0 then
+				reenviar, vez, depois = depois, 1, {}
+				task.wait(0.3)
+			end
+
+			if agora - marco > 0.5 then
+				if recusadas > mandadas * 0.3 then
+					taxa = math.max(60, taxa * 0.6)
+				else
+					taxa = math.min(1000, taxa * 1.2)
+				end
+				marco, mandadas, recusadas = agora, 0, 0
+			end
+
+			if t then
+				credito = math.min(credito + dt * taxa, 20)
+				local ignorar, comeco = ignorados(), os.clock()
+				paramsApoio.FilterDescendantsInstances = ignorar
+				while credito >= 1 and #esperando - cabeca < 500 and os.clock() - comeco < 0.005 do
+					local m
+					if reenviar[vez] then
+						m, vez = reenviar[vez], vez + 1
+					elseif proxima <= total then
+						m = lote[proxima]
+						if m.porCamada and not m.fixo and m.onda ~= camadaAtual then
+							if cabeca <= #esperando then break end
+							camadaAtual = m.onda
+						end
+						proxima = proxima + 1
+					else
+						break
+					end
+					if not m.feita then
+						mandar(m, t, ignorar)
+						credito = credito - 1
+					end
+				end
+			end
+			dt = RunService.Heartbeat:Wait()
+		end
+	end)
+	escuta:Disconnect()
+	if not ok then warn("[Construtor] " .. tostring(erro)) end
+	return prontas
+end
+
+local function colocar(minha)
+	if not ferramenta() or not workspace:FindFirstChild("Planks") then return false end
+	atualizarTudo()
+	if not base or not valido then return false end
+
+	local a, b = pontas()
+	local lista = {}
+	partir(lista, a, b, CIMA, 0, 0, limite())
+	for _, m in ipairs(lista) do m.fixo = ar.ligado end
+	local n = enviarLote(lista, alvoA or alvoB, function()
+		return colocaLigado and minha == rodada and not semCd and ferramenta() ~= nil
+	end, nil, 3)
+	if ar.ligado and n == #lista then ar.pilha = ar.pilha + ESPESSURA end
+	return n == #lista
+end
+
+local function colocarRapido(minha)
+	local planks = workspace:FindFirstChild("Planks")
+	if not planks or not centro then task.wait(0.3) return end
+	local pendentes, feitas, credito = 0, 0, 1
+	local proxima, relogio = nil, os.clock()
+	local ultimas, meios, pedacos = {}, {}, 1
+
+	local escuta = planks.ChildAdded:Connect(function(p)
+		task.defer(function()
+			if not p:IsA("BasePart") then return end
+			for i, meio in ipairs(meios) do
+				if Vector2.new(p.Position.X - meio.X, p.Position.Z - meio.Z).Magnitude < 1 then
+					ultimas[i] = p
+					pendentes = math.max(pendentes - 1, 0)
+					feitas = feitas + 1
+					relogio = os.clock()
+					if feitas % 5 == 0 or feitas < 5 then aviso("Madeiras: " .. feitas) end
+					break
+				end
+			end
+		end)
+	end)
+
+	local function ativo()
+		return colocaLigado and minha == rodada and semCd and blocoLigado and ferramenta() ~= nil
+	end
+
+	local ok, erro = pcall(function()
+		while ativo() do
+			local dt = RunService.Heartbeat:Wait()
+			credito = math.min(credito + dt * velocidade * 3, math.max(3, velocidade / 10))
+			if pendentes > 0 and os.clock() - relogio > 1.2 then
+				pendentes, proxima, ultimas = 0, nil, {}
+				aviso("Sincronizando...")
+			end
+			while credito >= 1 and pendentes < 8 * pedacos and ativo() do
+				if not proxima then
+					atualizarTudo()
+					proxima = base
+				end
+				if not proxima or not valido then
+					proxima = nil
+					task.wait(0.2)
+					break
+				end
+				local a, b = pontas(proxima)
+				local lista = {}
+				partir(lista, a, b, CIMA, 0, 0, limite())
+				pedacos = #lista
+				if pendentes == 0 then relogio = os.clock() end
+				for i, m in ipairs(lista) do
+					meios[i] = (m.a + m.b) / 2
+					local peca = not ar.ligado and ultimas[i] and ultimas[i].Parent and ultimas[i]
+					ferramenta().BuildPlank:FireServer(m.a, m.b, peca or alvoA, peca or alvoB, CIMA)
+					pendentes = pendentes + 1
+				end
+				for i = #meios, #lista + 1, -1 do meios[i], ultimas[i] = nil, nil end
+				proxima = proxima + ESPESSURA
+				if ar.ligado then ar.pilha = ar.pilha + ESPESSURA end
+				credito = credito - 1
+			end
+		end
+	end)
+	escuta:Disconnect()
+	if not ok then warn("[Construtor] " .. tostring(erro)) task.wait(0.5) end
+end
+
+local function ligarColoca(ligar)
+	if ligar and obra then aviso("Espere a construcao terminar") return end
+	colocaLigado = ligar
+	rodada = rodada + 1
+	local minha = rodada
+	if not ligar then cdAuto(false) aviso("Parado") return end
+	cdAuto(true)
+	ar.pilha = 0
+	task.spawn(function()
+		local feitas = 0
+		while colocaLigado and minha == rodada do
+			if not blocoLigado then
+				aviso("Ligue o bloco")
+				task.wait(0.2)
+			elseif not ferramenta() then
+				aviso("Segure o martelo")
+				task.wait(0.2)
+			elseif semCd then
+				colocarRapido(minha)
+				task.wait()
+			else
+				local comeco = os.clock()
+				local ok, feita = pcall(colocar, minha)
+				if minha ~= rodada then break end
+				if ok and feita then
+					feitas = feitas + 1
+					aviso("Madeiras: " .. feitas)
+					local resto = 1 / velocidade - (os.clock() - comeco)
+					if resto > 0 then task.wait(resto) end
+				else
+					aviso("Nao aceitou, tentando...")
+					task.wait(0.4)
+				end
+			end
+		end
+	end)
+end
+
+local function ligarBloco(ligar)
+	blocoLigado = ligar
+	if ligar then
+		criarBloco()
+	else
+		if bloco then bloco:Destroy() bloco = nil end
+		centro, base = nil, nil
+	end
+end
+
+-- ========= PUXAR ITENS (APENAS ITENS DE LONGE) =========
+local function obterPosicaoItem(inst)
+	if inst:IsA("Model") then
+		return inst:GetPivot().Position
+	elseif inst:IsA("BasePart") then
+		return inst.Position
+	end
+	return nil
+end
+
+local function acionarColetaItem(raiz)
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+
+	for _, d in ipairs(raiz:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and fireproximityprompt then
+			pcall(function()
+				local hold = d.HoldDuration
+				d.HoldDuration = 0
+				fireproximityprompt(d)
+				d.HoldDuration = hold
+			end)
+		elseif d:IsA("ClickDetector") and fireclickdetector then
+			pcall(fireclickdetector, d)
+		end
+	end
+
+	if root and firetouchinterest then
+		local alvoPart = raiz:IsA("BasePart") and raiz or raiz:FindFirstChildWhichIsA("BasePart", true)
+		if alvoPart then
+			pcall(function()
+				firetouchinterest(root, alvoPart, 0)
+				task.wait(0.05)
+				firetouchinterest(root, alvoPart, 1)
+			end)
+		end
+	end
+end
+
+local function ehItemRaiz(obj, alvoNome, char)
+	if obj:IsDescendantOf(char) or obj:IsDescendantOf(player) then return false end
+	if string.lower(obj.Name) ~= alvoNome then return false end
+	if not (obj:IsA("BasePart") or obj:IsA("Model")) then return false end
+
+	if obj.Parent and obj.Parent:IsA("Model") and string.lower(obj.Parent.Name) == alvoNome then
+		return false
+	end
+	return true
+end
+
+local function buscarItensLonge(nomeItem, posJogador)
+	local char = player.Character
+	if not char then return {} end
+
+	local alvoNome = string.lower(nomeItem)
+	local encontrados = {}
+	local vistos = {}
+
+	local function adicionar(obj)
+		if vistos[obj] then return end
+		if ehItemRaiz(obj, alvoNome, char) then
+			local pos = obterPosicaoItem(obj)
+			if pos and (pos - posJogador).Magnitude >= distanciaMinima then
+				vistos[obj] = true
+				table.insert(encontrados, obj)
+			end
+		end
+	end
+
+	local pastasBusca = {"Pickups", "Items", "Drops", "Loot", "WorldItems", "Spawns"}
+	for _, nomePasta in ipairs(pastasBusca) do
+		local pasta = workspace:FindFirstChild(nomePasta)
+		if pasta then
+			for _, obj in ipairs(pasta:GetDescendants()) do
+				adicionar(obj)
+			end
+		end
+	end
+
+	if #encontrados == 0 then
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			adicionar(obj)
+		end
+	end
+
+	return encontrados
+end
+
+local function pegarItem(nomeItem)
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		aviso("Personagem nao encontrado")
+		return
+	end
+
+	local encontrados = buscarItensLonge(nomeItem, root.Position)
+	if #encontrados == 0 then
+		aviso("Nenhum '" .. nomeItem .. "' longe (>= " .. distanciaMinima .. " studs)")
+		return
+	end
+
+	table.sort(encontrados, function(a, b)
+		local pa, pb = obterPosicaoItem(a), obterPosicaoItem(b)
+		if not pa then return false end
+		if not pb then return true end
+		return (pa - root.Position).Magnitude < (pb - root.Position).Magnitude
+	end)
+
+	local alvo = encontrados[1]
+	local posAlvo = obterPosicaoItem(alvo)
+	if not posAlvo then
+		aviso("Nao consegui ler a posicao de '" .. nomeItem .. "'")
+		return
+	end
+
+	if modoTP then
+		local voltar = root.CFrame
+		root.CFrame = CFrame.new(posAlvo + Vector3.new(0, 2, 0))
+		task.wait(0.15)
+		acionarColetaItem(alvo)
+		task.wait(0.2)
+		if root and root.Parent then
+			root.CFrame = voltar
+		end
+		aviso("Pegou (" .. nomeItem .. "): " .. math.floor((posAlvo - voltar.Position).Magnitude) .. "m")
+	else
+		local destino = CFrame.new(root.Position + root.CFrame.LookVector * 3 + Vector3.new(0, 1, 0))
+		local ok = false
+		if alvo:IsA("Model") then
+			ok = pcall(function() alvo:PivotTo(destino) end)
+		elseif alvo:IsA("BasePart") then
+			ok = pcall(function() alvo.CFrame = destino end)
+		end
+		if ok then
+			acionarColetaItem(alvo)
+			aviso("Puxado: " .. nomeItem)
+		else
+			aviso("Nao foi possivel mover: " .. nomeItem)
+		end
+	end
+end
+
+-- ========= CONSTRUCOES (casa, plataforma, escada, corredor, bola) =========
+local projetos = {
+	casa = {nome = "Casa", largura = 10, altura = 10, grossura = 4, frente = false, frenteDist = 12},
+	plataforma = {nome = "Plataforma", largura = 12, camadas = 5, frente = false, frenteDist = 12},
+	escada = {nome = "Escada", largura = 8, altura = 10, comprimento = 20, camadas = 1, frente = false, frenteDist = 12},
+	corredor = {nome = "Corredor", largura = 8, altura = 10, comprimento = 24, grossura = 2, chao = 1, teto = true, frente = false, frenteDist = 12},
+	bola = {nome = "Bola", raio = 8, grossura = 1, frente = false, frenteDist = 12, entradaLargura = 4, entradaAltura = 6},
+}
+for _, p in pairs(projetos) do p.previa, p.partes, p.pasta = false, {}, nil end
+projetos.casa.viraPorta, projetos.bola.viraPorta = true, true
+
+projetos.casa.janela = true
+projetos.casa.janelaLargura = 4
+projetos.casa.janelaAltura = 4
+projetos.casa.janelaAlturaPe = 3
+
+local function pedacos(comp)
+	return math.max(1, math.ceil(comp / limite() - 0.001))
+end
+
+local function lugar(p)
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+	local look = workspace.CurrentCamera.CFrame.LookVector
+	local plano = Vector3.new(look.X, 0, look.Z)
+	if plano.Magnitude < 0.01 then return nil end
+	local dir = plano.Unit
+	local onde = root.Position
+
+	if p and p.frente then
+		local metade = 0
+		if p == projetos.casa or p == projetos.plataforma then metade = p.largura / 2 end
+		if p == projetos.corredor then metade = p.comprimento / 2 end
+		if p == projetos.bola then metade = p.raio end
+		local dist = math.max(p.frenteDist or 12, metade > 0 and metade + 2 or 0)
+		onde = root.Position + dir * dist
+	end
+
+	local piso, chaoPeca
+	if ar.ligado then
+		piso = root.Position.Y - 3 + ar.altura
+		chaoPeca = ar.chao(root.Position)
+	else
+		piso, chaoPeca = pecaEmbaixo(onde)
+		if not piso then piso, chaoPeca = pecaEmbaixo(root.Position) end
+		if not piso then return nil end
+	end
+	if p and p.frente and p.viraPorta then dir = -dir end
+	return onde, dir, piso, chaoPeca
+end
+
+local function ponto(meio, f, x, y, z)
+	local r = f:Cross(CIMA).Unit
+	return Vector3.new(meio.X + r.X * x + f.X * z, y, meio.Z + r.Z * x + f.Z * z)
+end
+
+local function somar(lista, a, b, normal, onda, emFila)
+	partir(lista, a, b, normal, onda, 0, limite(), emFila)
+end
+
+local function grossuraReal(p)
+	return math.min(p.grossura, p.largura - 2)
+end
+
+local function vaoJanela(p, piso)
+	local JW = math.min(p.janelaLargura or 4, p.largura - 4)
+	local JH = math.min(p.janelaAltura or 4, p.altura - 4)
+	if not p.janela or JW < 1 or JH < 1 then return nil end
+	local y0 = piso + (p.janelaAlturaPe or 3)
+	local primeira, ultima
+	for i = 0, p.altura / 2 - 1 do
+		local y = piso + 0.5 + 2 * i
+		if y >= y0 and y <= y0 + JH then
+			primeira = primeira or i
+			ultima = i
+		end
+	end
+	if not primeira then return nil end
+	return primeira, ultima, JW / 2
+end
+
+function projetos.casa.plano(meio, f, piso)
+	local p = projetos.casa
+	local r = f:Cross(CIMA).Unit
+	local G, h, linhas = grossuraReal(p), p.largura / 2, p.altura / 2
+	local e = h - G * ESPESSURA
+	local lista = {}
+	local function parede(x1, z1, x2, z2, y, normal, onda)
+		somar(lista, ponto(meio, f, x1, y, z1), ponto(meio, f, x2, y, z2), normal, onda)
+	end
+
+	local primeira, ultima, meia = vaoJanela(p, piso)
+	local meiaLado = primeira and math.min(meia, e - MINIMO) or 0
+	local barra = nil
+	if primeira and ultima - primeira >= 2 then barra = math.floor((primeira + ultima) / 2) end
+
+	for i = 0, linhas - 1 do
+		local y = piso + 0.5 + 2 * i
+		local aberta = primeira and i >= primeira and i <= ultima and i ~= barra
+
+		for c = 0, G - 1 do
+			local z = e + c * ESPESSURA
+
+			if i < 3 then
+				parede(-h, z, -2, z, y, f, i)
+				parede(2, z, h, z, y, f, i)
+			else
+				parede(-h, z, h, z, y, f, i)
+			end
+
+			if aberta then
+				parede(-h, -z, -meia, -z, y, -f, i)
+				parede(meia, -z, h, -z, y, -f, i)
+				if meia >= 2 then parede(-0.55, -z, 0.55, -z, y, -f, i) end
+			else
+				parede(-h, -z, h, -z, y, -f, i)
+			end
+
+			for _, s in ipairs({-1, 1}) do
+				local x, normal = z * s, r * s
+				if aberta and meiaLado >= 0.5 then
+					parede(x, -e, x, -meiaLado, y, normal, i)
+					parede(x, meiaLado, x, e, y, normal, i)
+					if meiaLado >= 2 then parede(x, -0.55, x, 0.55, y, normal, i) end
+				else
+					parede(x, -e, x, e, y, normal, i)
+				end
+			end
+		end
+	end
+
+	for c = 0, G - 1 do
+		local y = piso + p.altura + (c - 1) * ESPESSURA
+		for k = 0, h - 1 do
+			local x = -h + 1 + 2 * k
+			somar(lista, ponto(meio, f, x, y, -h), ponto(meio, f, x, y, h), CIMA, linhas + c, true)
+		end
+	end
+	return lista
+end
+
+function projetos.casa.total()
+	local p = projetos.casa
+	local G, h, linhas = grossuraReal(p), p.largura / 2, p.altura / 2
+	local inteira, porta = pedacos(p.largura), pedacos(h - 2)
+	local lado = pedacos(p.largura - 2 * G * ESPESSURA)
+	local paredes = 3 * 2 * porta + (linhas - 3) * inteira + linhas * inteira + linhas * 2 * lado
+	return G * paredes + G * h * inteira
+end
+
+local function caixa(lista, meio, f, x1, x2, y1, y2, z1, z2)
+	table.insert(lista, {
+		centro = ponto(meio, f, (x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2),
+		tamanho = Vector3.new(x2 - x1, y2 - y1, z2 - z1),
+		direcao = f,
+	})
+end
+
+function projetos.casa.caixas(meio, f, piso)
+	local p = projetos.casa
+	local T, h = grossuraReal(p) * ESPESSURA, p.largura / 2
+	local e = h - T
+	local base, topo, porta = piso - 0.5, piso + p.altura - 0.5, piso + 5.5
+	local lista = {}
+	caixa(lista, meio, f, -h, -2, base, porta, e, h)
+	caixa(lista, meio, f, 2, h, base, porta, e, h)
+	if topo > porta then caixa(lista, meio, f, -h, h, porta, topo, e, h) end
+	caixa(lista, meio, f, -h, h, base, topo, -h, -e)
+	caixa(lista, meio, f, -h, -e, base, topo, -e, e)
+	caixa(lista, meio, f, e, h, base, topo, -e, e)
+	caixa(lista, meio, f, -h, h, topo, topo + T, -h, h)
+
+	local primeira, ultima, meia = vaoJanela(p, piso)
+	if primeira then
+		local y0, y1 = piso - 0.5 + 2 * primeira, piso + 1.5 + 2 * ultima
+		caixa(lista, meio, f, -meia, meia, y0, y1, -h, -e)
+		local lado = math.min(meia, e - MINIMO)
+		if lado >= 0.5 then
+			caixa(lista, meio, f, -h, -e, y0, y1, -lado, lado)
+			caixa(lista, meio, f, e, h, y0, y1, -lado, lado)
+		end
+	end
+	return lista
+end
+
+local function avanco()
+	return 0
+end
+
+function projetos.plataforma.plano(meio, f, piso)
+	local p = projetos.plataforma
+	local h = p.largura / 2
+	local lista = {}
+	for c = 0, p.camadas - 1 do
+		local y = piso + c * ESPESSURA
+		for k = 0, h - 1 do
+			local x = -h + 1 + 2 * k
+			somar(lista, ponto(meio, f, x, y, avanco(p) - h), ponto(meio, f, x, y, avanco(p) + h), CIMA, c, true)
+		end
+	end
+	return lista
+end
+
+function projetos.plataforma.total()
+	local p = projetos.plataforma
+	return p.camadas * (p.largura / 2) * pedacos(p.largura)
+end
+
+function projetos.plataforma.caixas(meio, f, piso)
+	local p = projetos.plataforma
+	local h = p.largura / 2
+	local lista = {}
+	caixa(lista, meio, f, -h, h, piso, piso + p.camadas * ESPESSURA, avanco(p) - h, avanco(p) + h)
+	return lista
+end
+
+local INICIO = 2
+
+local function medidaRampa(p)
+	local comp = math.sqrt(p.comprimento ^ 2 + p.altura ^ 2)
+	return comp, ESPESSURA * comp / p.comprimento
+end
+
+function projetos.escada.plano(meio, f, piso)
+	local p = projetos.escada
+	local h = p.largura / 2
+	local _, passo = medidaRampa(p)
+	local lista = {}
+	for c = 0, p.camadas - 1 do
+		local y = piso + c * passo
+		for k = 0, h - 1 do
+			local x = -h + 1 + 2 * k
+			somar(lista, ponto(meio, f, x, y, INICIO),
+				ponto(meio, f, x, y + p.altura, INICIO + p.comprimento), CIMA, c, true)
+		end
+	end
+	return lista
+end
+
+function projetos.escada.total()
+	local p = projetos.escada
+	return p.camadas * (p.largura / 2) * pedacos((medidaRampa(p)))
+end
+
+function projetos.escada.caixas(meio, f, piso)
+	local p = projetos.escada
+	local comp, passo = medidaRampa(p)
+	local a = ponto(meio, f, 0, piso, INICIO)
+	local b = ponto(meio, f, 0, piso + p.altura, INICIO + p.comprimento)
+	local sobe = ESPESSURA / 2 + (p.camadas - 1) * passo / 2
+	return {{
+		centro = (a + b) / 2 + CIMA * sobe,
+		tamanho = Vector3.new(p.largura, p.camadas * ESPESSURA, comp),
+		direcao = (b - a).Unit,
+	}}
+end
+
+local function corredorGrossura(p)
+	return math.max(1, math.min(p.grossura, math.floor((p.largura - 2) / (2 * ESPESSURA))))
+end
+
+function projetos.corredor.plano(meio, f, piso)
+	local p = projetos.corredor
+	local r = f:Cross(CIMA).Unit
+	local G = corredorGrossura(p)
+	local h = p.largura / 2
+	local linhas = math.max(1, math.ceil(p.altura / 2))
+	local e = h - G * ESPESSURA
+	local comp = p.comprimento
+	local z0, z1 = -comp / 2, comp / 2
+
+	local lista = {}
+
+	local function parede(x1, z1p, x2, z2p, y, normal, onda)
+		somar(lista, ponto(meio, f, x1, y, z1p), ponto(meio, f, x2, y, z2p), normal, onda)
+	end
+
+	for i = 0, linhas - 1 do
+		local y = piso + 0.5 + 2 * i
+		for c = 0, G - 1 do
+			local x = e + c * ESPESSURA
+			parede(-x, z0, -x, z1, y, -r, i)
+			parede(x, z0, x, z1, y, r, i)
+		end
+	end
+
+	if p.teto then
+		for c = 0, G - 1 do
+			local y = piso + p.altura + (c - 1) * ESPESSURA
+			for k = 0, math.ceil(comp / LARGURA) - 1 do
+				local z = z0 + 1 + 2 * k
+				somar(lista, ponto(meio, f, -h, y, z), ponto(meio, f, h, y, z), CIMA, linhas + c, true)
+			end
+		end
+	end
+
+	if p.chao and p.chao > 0 then
+		local nFileiras = math.max(1, math.ceil(p.largura / LARGURA))
+		local passo = p.largura / nFileiras
+		for c = 0, p.chao - 1 do
+			local y = piso + 0.5 + c * ESPESSURA
+			for i = 0, nFileiras - 1 do
+				local desl = -h + passo * (i + 0.5)
+				somar(lista,
+					ponto(meio, f, desl, y, z0),
+					ponto(meio, f, desl, y, z1),
+					CIMA, 100000 + c * 1000 + i, false)
+			end
+		end
+	end
+	return lista
+end
+
+function projetos.corredor.total()
+	local p = projetos.corredor
+	local G = corredorGrossura(p)
+	local linhas = math.max(1, math.ceil(p.altura / 2))
+	local nFileiras = math.max(1, math.ceil(p.largura / LARGURA))
+	local compPecas = pedacos(p.comprimento)
+	local paredes = 2 * G * linhas * compPecas
+	local teto = p.teto and (G * math.ceil(p.comprimento / LARGURA) * pedacos(p.largura)) or 0
+	local chao = (p.chao or 0) * nFileiras * compPecas
+	return paredes + teto + chao
+end
+
+function projetos.corredor.caixas(meio, f, piso)
+	local p = projetos.corredor
+	local G = corredorGrossura(p)
+	local T = G * ESPESSURA
+	local h = p.largura / 2
+	local comp = p.comprimento
+	local z0, z1 = -comp / 2, comp / 2
+	local base = piso - 0.5
+	local topo = piso + p.altura - 0.5
+	local lista = {}
+	caixa(lista, meio, f, -h, -h + T, base, topo, z0, z1)
+	caixa(lista, meio, f, h - T, h, base, topo, z0, z1)
+	if p.teto then
+		caixa(lista, meio, f, -h, h, topo, topo + T, z0, z1)
+	end
+	if p.chao and p.chao > 0 then
+		caixa(lista, meio, f, -h, h, base, base + p.chao * ESPESSURA, z0, z1)
+	end
+	return lista
+end
+
+local PASSO_RAIO = 0.7
+
+local function raiosDaBola(R)
+	local raios, n = {}, math.floor(R / ESPESSURA * 2)
+	for k = 1, n do
+		local d = (k - 0.5) * ESPESSURA - R
+		raios[k] = math.sqrt(math.max(R * R - d * d, 0))
+	end
+	for k = 2, n do raios[k] = math.min(raios[k], raios[k - 1] + PASSO_RAIO) end
+	for k = n - 1, 1, -1 do raios[k] = math.min(raios[k], raios[k + 1] + PASSO_RAIO) end
+	return raios
+end
+
+function projetos.bola.plano(meio, f, piso)
+	local p = projetos.bola
+	local r = f:Cross(CIMA).Unit
+	local G = math.max(1, p.grossura)
+	local meiaPorta = (p.entradaLargura or 4) / 2
+	local alturaPorta = p.entradaAltura or 6
+	local raios = raiosDaBola(p.raio)
+	local lista = {}
+	local vergaFeita = {}
+
+	local function madeira(a, b, onda)
+		local antes = #lista
+		somar(lista, a, b, CIMA, onda, false)
+		for i = antes + 1, #lista do lista[i].porCamada = true end
+	end
+
+	for k, raio in ipairs(raios) do
+		local y = piso + (k - 1) * ESPESSURA
+		local naPorta = (k - 0.5) * ESPESSURA < alturaPorta
+		for c = 0, G - 1 do
+			local rr = raio + c * LARGURA
+			local n = math.max(6, math.ceil(2 * math.pi * rr / 2.5))
+			local function ponta(j)
+				local ang = -math.pi / 2 + j / n * math.pi * 2
+				return rr * math.cos(ang), rr * math.sin(ang)
+			end
+			local function mundo(x, z)
+				return Vector3.new(meio.X + r.X * x + f.X * z, y, meio.Z + r.Z * x + f.Z * z)
+			end
+			local vaoA, vaoB = nil, nil
+			for j = 0, n - 1 do
+				local x1, z1 = ponta(j)
+				local x2, z2 = ponta(j + 1)
+				local naFrente = z1 + z2 > 0 and math.min(x1, x2) < meiaPorta and math.max(x1, x2) > -meiaPorta
+				if naFrente and (naPorta or not vergaFeita[c]) then
+					vaoA = vaoA or mundo(x1, z1)
+					vaoB = mundo(x2, z2)
+				else
+					madeira(mundo(x1, z1), mundo(x2, z2), k * 10)
+				end
+			end
+			if not naPorta and not vergaFeita[c] then
+				vergaFeita[c] = true
+				if vaoA then madeira(vaoA, vaoB, k * 10 + 1) end
+			end
+		end
+		if k == 1 or k == #raios then
+			local x = r * raio
+			local c = Vector3.new(meio.X, y, meio.Z)
+			madeira(c - x, c + x, k * 10 + 2)
+		end
+	end
+	return lista
+end
+
+function projetos.bola.total()
+	local p = projetos.bola
+	return math.floor(8 * p.raio * p.raio * math.max(1, p.grossura))
+end
+
+function projetos.bola.caixas(meio, f, piso)
+	local p = projetos.bola
+	local R = p.raio
+	return {{
+		centro = Vector3.new(meio.X, piso + R, meio.Z),
+		tamanho = Vector3.new(R * 2, R * 2, R * 2),
+		direcao = f,
+	}}
+end
+
+local function apagarPrevia(p)
+	if p.pasta then p.pasta:Destroy() end
+	p.pasta, p.partes, p.marca = nil, {}, nil
+end
+
+local function desenharPrevia(p)
+	if not p.previa or (obra and obra.projeto == p) then return end
+	local meio, f, piso = lugar(p)
+	if not meio then return end
+	local marca = {math.floor(meio.X * 4), math.floor(meio.Z * 4), math.floor(piso * 4),
+		math.floor(f.X * 100), math.floor(f.Z * 100)}
+	for _, k in ipairs({"largura", "altura", "comprimento", "camadas", "grossura", "raio", "chao", "teto",
+		"janela", "janelaLargura", "janelaAlturaPe", "entradaLargura", "entradaAltura"}) do
+		table.insert(marca, tostring(p[k]))
+	end
+	marca = table.concat(marca, " ")
+	if p.marca == marca and p.pasta and p.pasta.Parent == workspace then return end
+	if not p.pasta or p.pasta.Parent ~= workspace then
+		apagarPrevia(p)
+		p.pasta = Instance.new("Folder")
+		p.pasta.Name = "Previa" .. p.nome
+		p.pasta.Parent = workspace
+	end
+	local caixas = p.caixas(meio, f, piso)
+	for i, c in ipairs(caixas) do
+		local parte = p.partes[i]
+		if not parte then
+			parte = Instance.new("Part")
+			parte.Anchored = true
+			parte.CanCollide = false
+			parte.CanTouch = false
+			parte.CanQuery = false
+			parte.CastShadow = false
+			parte.Material = Enum.Material.SmoothPlastic
+			parte.Color = Color3.fromRGB(40, 255, 120)
+			parte.Transparency = 0.65
+			local contornoRoxo = Instance.new("SelectionBox")
+			contornoRoxo.Color3 = Color3.fromRGB(170, 60, 255)
+			contornoRoxo.LineThickness = 0.08
+			contornoRoxo.Adornee = parte
+			contornoRoxo.Parent = parte
+			parte.Parent = p.pasta
+			p.partes[i] = parte
+		end
+		if p == projetos.bola then
+			parte.Shape = Enum.PartType.Ball
+		else
+			parte.Shape = Enum.PartType.Block
+		end
+		parte.Size = c.tamanho
+		parte.CFrame = CFrame.lookAt(c.centro, c.centro + c.direcao)
+	end
+	for i = #p.partes, #caixas + 1, -1 do
+		p.partes[i]:Destroy()
+		p.partes[i] = nil
+	end
+	p.marca = marca
+end
+
+local relogioPrevia = 0
+local conexaoPrevia = RunService.Heartbeat:Connect(function(dt)
+	relogioPrevia = relogioPrevia + dt
+	if relogioPrevia < 0.1 then return end
+	relogioPrevia = 0
+	for _, p in pairs(projetos) do
+		if p.previa then desenharPrevia(p) end
+	end
+end)
+
+local function montarFila(plano)
+	local ondas, chaves = {}, {}
+	for _, m in ipairs(plano) do
+		if not ondas[m.onda] then
+			ondas[m.onda] = {}
+			table.insert(chaves, m.onda)
+		end
+		table.insert(ondas[m.onda], m)
+	end
+	table.sort(chaves)
+	local fila = {}
+	for _, o in ipairs(chaves) do
+		for _, m in ipairs(ondas[o]) do table.insert(fila, m) end
+	end
+	return fila
+end
+
+local function construir(p, aoTerminar)
+	local meio, f, piso, chaoPeca = lugar(p)
+	if not ferramenta() then aviso("Segure o martelo") return aoTerminar() end
+	if colocaLigado then aviso("Desligue o coloca") return aoTerminar() end
+	if not meio then aviso("Fique no chao e olhe para frente") return aoTerminar() end
+
+	desenharPrevia(p)
+	local noAr = ar.ligado
+	local esta = {projeto = p}
+	obra = esta
+	cdAuto(true)
+
+	task.spawn(function()
+		local feitas, total, mostrado = 0, 0, 0
+		local function continuar()
+			return obra == esta
+		end
+		local function contou()
+			feitas = feitas + 1
+			if os.clock() - mostrado >= 0.1 then
+				mostrado = os.clock()
+				aviso(p.nome .. ": " .. feitas .. "/" .. total)
+			end
+		end
+		local ok, erro = pcall(function()
+			aviso("Preparando...")
+			task.wait()
+			local fila = montarFila(p.plano(meio, f, piso))
+			total = #fila
+			for _, m in ipairs(fila) do m.fixo = noAr end
+			enviarLote(fila, chaoPeca, continuar, contou, noAr and 10 or nil)
+		end)
+		if not ok then warn("[Construtor] " .. tostring(erro)) end
+		task.wait()
+		if not continuar() then
+			aviso(p.nome .. " parada")
+		elseif not ok then
+			aviso("Erro na construcao")
+		elseif noAr and feitas == 0 then
+			aviso("O jogo nao aceitou madeira no ar")
+		elseif feitas < total then
+			aviso("O jogo recusou " .. (total - feitas) .. " madeiras")
+		else
+			aviso(p.nome .. " pronta")
+		end
+		if obra == esta then obra = nil end
+		cdAuto(false)
+		aoTerminar()
+	end)
+end
+
+-- ========= MARTELO DOURADO =========
+local function itemNaMao()
+	local char = player.Character
+	return char and char:FindFirstChildOfClass("Tool")
+end
+
+local NOMES_CD = {"cooldown", "cool", "delay", "debounce", "interval"}
+local originais, vistos = {}, {}
+
+local function ehEspera(nome)
+	nome = string.lower(nome)
+	for _, k in ipairs(NOMES_CD) do
+		if string.find(nome, k, 1, true) then return true end
+	end
+	return false
+end
+
+local function trocarValor(inst, chave, atual, novo, escrever)
+	vistos[inst] = vistos[inst] or {}
+	if not vistos[inst][chave] then
+		vistos[inst][chave] = true
+		table.insert(originais, function() escrever(atual) end)
+	end
+	escrever(novo)
+end
+
+local function zerar(inst)
+	for nome, v in pairs(inst:GetAttributes()) do
+		if ehEspera(nome) and ((type(v) == "number" and v > 0) or v == true) then
+			local novo = 0
+			if v == true then novo = false end
+			trocarValor(inst, "@" .. nome, v, novo, function(x) inst:SetAttribute(nome, x) end)
+		end
+	end
+	if inst:IsA("ValueBase") and ehEspera(inst.Name) then
+		local v = inst.Value
+		if (type(v) == "number" and v > 0) or v == true then
+			local novo = 0
+			if v == true then novo = false end
+			trocarValor(inst, "Value", v, novo, function(x) inst.Value = x end)
+		end
+	end
+end
+
+local function restaurarEsperas()
+	for _, desfazer in ipairs(originais) do pcall(desfazer) end
+	originais, vistos = {}, {}
+end
+
+local NOMES_MUN = {
+	ammo = true, currentammo = true, clip = true, mag = true, magazine = true, bullets = true,
+	rounds = true, reserve = true, wood = true, woodcount = true, planks = true, plankcount = true,
+	madeira = true, municao = true
+}
+local CHEIO = 9999999999
+local municoes = {}
+local escaneando = false
+
+local function aplicarMunicao()
+	for _, m in ipairs(municoes) do
+		pcall(function()
+			local v = m.ler()
+			if type(v) == "number" and v ~= CHEIO then m.escrever(CHEIO) end
+		end)
+	end
+end
+
+local function restaurarMunicao()
+	for _, m in ipairs(municoes) do pcall(m.escrever, m.original) end
+	municoes = {}
+end
+
+local function achar(nome, ler, escrever)
+	local v = ler()
+	if type(v) == "number" and #municoes < 100 then
+		table.insert(municoes, {nome = nome, ler = ler, escrever = escrever, original = v})
+	end
+end
+
+local function reescanear()
+	if escaneando then return end
+	escaneando = true
+	aviso("Escaneando...")
+	task.spawn(function()
+		local ok, erro = pcall(function()
+			restaurarMunicao()
+			local raizes = {player, player.Character, itemNaMao()}
+			for _, raiz in pairs(raizes) do
+				local lista = raiz:GetDescendants()
+				table.insert(lista, raiz)
+				for _, d in ipairs(lista) do
+					for nome in pairs(d:GetAttributes()) do
+						if NOMES_MUN[string.lower(nome)] then
+							achar(nome, function() return d:GetAttribute(nome) end,
+								function(x) d:SetAttribute(nome, x) end)
+						end
+					end
+					if (d:IsA("IntValue") or d:IsA("NumberValue")) and NOMES_MUN[string.lower(d.Name)] then
+						achar(d.Name, function() return d.Value end, function(x) d.Value = x end)
+					end
+				end
+			end
+			if getgc then
+				local marco = os.clock()
+				for _, t in ipairs(getgc(true)) do
+					if type(t) == "table" then
+						for k, v in next, t do
+							if type(k) == "string" and type(v) == "number" and NOMES_MUN[string.lower(k)] then
+								achar(k, function() return rawget(t, k) end, function(x)
+									if setreadonly then pcall(setreadonly, t, false) end
+									rawset(t, k, x)
+								end)
+							end
+						end
+					end
+					if os.clock() - marco > 0.004 then
+						task.wait()
+						marco = os.clock()
+					end
+				end
+			end
+			aplicarMunicao()
+		end)
+		escaneando = false
+		if not ok then
+			warn("[Construtor] " .. tostring(erro))
+			aviso("Erro ao escanear")
+		elseif #municoes == 0 then
+			aviso("Nao achei municao no jogo")
+		else
+			aviso("Achei " .. #municoes .. " valores")
+		end
+	end)
+end
+
+local function diagnostico()
+	local tool = itemNaMao()
+	if not tool then return "Segure o martelo primeiro" end
+	local linhas = {"ITEM: " .. tool.Name}
+	local function add(inst)
+		if #linhas >= 80 then return end
+		local linha = inst.ClassName .. " " .. inst.Name
+		if inst:IsA("ValueBase") then linha = linha .. " = " .. tostring(inst.Value) end
+		table.insert(linhas, linha)
+		for nome, v in pairs(inst:GetAttributes()) do
+			table.insert(linhas, "  atributo " .. nome .. " = " .. tostring(v))
+		end
+	end
+	add(tool)
+	for _, d in ipairs(tool:GetDescendants()) do add(d) end
+	table.insert(linhas, "BuildPlank: " .. tostring(tool:FindFirstChild("BuildPlank") ~= nil))
+	for nome, v in pairs(player:GetAttributes()) do
+		table.insert(linhas, "jogador " .. nome .. " = " .. tostring(v))
+	end
+	for nome, v in pairs(player.Character:GetAttributes()) do
+		table.insert(linhas, "personagem " .. nome .. " = " .. tostring(v))
+	end
+	for _, m in ipairs(municoes) do
+		table.insert(linhas, "municao " .. m.nome .. " (era " .. tostring(m.original) .. ")")
+	end
+	return table.concat(linhas, "\n")
+end
+
+local autoCd, cdDoScript = true, false
+local acumulado = 0
+local conexaoCd = RunService.Heartbeat:Connect(function(dt)
+	if not semCd then return end
+	acumulado = acumulado + dt
+	if acumulado < 0.15 then return end
+	acumulado = 0
+	local tool
+	if cdDoScript then tool = ferramenta() else tool = itemNaMao() end
+	if tool then
+		tool.Enabled = true
+		pcall(zerar, tool)
+		for _, d in ipairs(tool:GetDescendants()) do pcall(zerar, d) end
+		pcall(zerar, player.Character)
+	end
+	aplicarMunicao()
+end)
+
+local mostrarCd = nil
+
+cdAuto = function(ligar)
+	if ligar then
+		if autoCd and not semCd then
+			semCd, cdDoScript = true, true
+			if mostrarCd then mostrarCd(true) end
+		end
+	elseif cdDoScript and not obra and not colocaLigado then
+		semCd, cdDoScript = false, false
+		if mostrarCd then mostrarCd(false) end
+		restaurarEsperas()
+		for _, m in ipairs(municoes) do pcall(m.escrever, m.original) end
+	end
+end
+
+local semSombra = {}
+local escutaSombra = nil
+
+local function tirarSombra(p)
+	if p:IsA("BasePart") and p.CastShadow ~= false then
+		p.CastShadow = false
+		semSombra[p] = true
+	end
+end
+
+local function ligarMenosLag(ligar)
+	if escutaSombra then escutaSombra:Disconnect() escutaSombra = nil end
+	local planks = workspace:FindFirstChild("Planks")
+	if ligar then
+		if planks then
+			for _, p in ipairs(planks:GetChildren()) do tirarSombra(p) end
+			escutaSombra = planks.ChildAdded:Connect(tirarSombra)
+		end
+	else
+		for p in pairs(semSombra) do p.CastShadow = true end
+		semSombra = setmetatable({}, {__mode = "k"})
+	end
+end
+setmetatable(semSombra, {__mode = "k"})
+
+-- ========= INTERFACE HUB 7W7 =========
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local playerGui = player:WaitForChild("PlayerGui")
+
+local TITULO = "HUB 7W7 | V2"
+local SUBTITULO = "by nicole"
+
+local function imagem(id)
+	return "rbxthumb://type=Asset&id=" .. id .. "&w=420&h=420"
+end
+
+local IMG_FUNDO = imagem("127957198258216")
+local IMG_BOTAO_ABRIR_FECHAR = imagem("18463649483")
+local IMG_LOGO = imagem("114082256467029")
+local SOM_MUSICA = "rbxassetid://113498325718677"
+local SOM_CLIQUE = "rbxassetid://125894130015347"
+local VOLUME_MUSICA = 0.5
+
+local BRANCO = Color3.new(1, 1, 1)
+local CINZA = Color3.fromRGB(165, 165, 172)
+local DESCRICAO_COR = Color3.fromRGB(205, 205, 212)
+local APAGADO = Color3.fromRGB(80, 80, 85)
+local VERDE = Color3.fromRGB(52, 199, 89)
+local ROXO = Color3.fromRGB(140, 70, 210)
+local conexoesTela = {}
+
+local function novo(classe, props, pai)
+	local obj = Instance.new(classe)
+	if obj:IsA("GuiObject") then
+		obj.BorderSizePixel = 0
+	end
+	for chave, valor in pairs(props) do
+		obj[chave] = valor
+	end
+	obj.Parent = pai
+	return obj
+end
+
+local function canto(obj, arredondado)
+	novo("UICorner", { CornerRadius = UDim.new(0, arredondado) }, obj)
+end
+
+local function quadro(pai, x, y, w, h, cor, transparencia, arredondado)
+	local f = novo("Frame", {
+		Position = UDim2.new(0, x, 0, y),
+		Size = UDim2.new(0, w, 0, h),
+		BackgroundColor3 = cor or BRANCO,
+		BackgroundTransparency = transparencia or 0,
+	}, pai)
+	if arredondado then
+		canto(f, arredondado)
+	end
+	return f
+end
+
+local function texto(pai, conteudo, x, y, w, h, tamanhoLetra, cor, fonte)
+	return novo("TextLabel", {
+		Position = UDim2.new(0, x, 0, y),
+		Size = UDim2.new(0, w, 0, h),
+		BackgroundTransparency = 1,
+		Text = conteudo,
+		TextSize = tamanhoLetra,
+		TextColor3 = cor or BRANCO,
+		Font = fonte or Enum.Font.GothamMedium,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, pai)
+end
+
+local function botaoInvisivel(pai, x, y, w, h)
+	return novo("TextButton", {
+		Position = UDim2.new(0, x, 0, y),
+		Size = UDim2.new(0, w, 0, h),
+		BackgroundTransparency = 1,
+		Text = "",
+		ZIndex = 5,
+	}, pai)
+end
+
+local function traco(pai, cx, cy, comprimentoTraco, angulo, cor)
+	local f = quadro(pai, cx, cy, comprimentoTraco, 3, cor or CINZA, 0, 2)
+	f.AnchorPoint = Vector2.new(0.5, 0.5)
+	f.Rotation = angulo
+	return f
+end
+
+local function anel(pai, x, y, medida, cor)
+	local f = quadro(pai, x, y, medida, medida, BRANCO, 1, medida)
+	novo("UIStroke", { Color = cor or CINZA, Thickness = 3 }, f)
+	return f
+end
+
+gui = novo("ScreenGui", {
+	Name = "HubTest",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 50,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, (gethui and gethui()) or playerGui)
+
+local musica = novo("Sound", { SoundId = SOM_MUSICA, Looped = true, Volume = 0 }, gui)
+local clique = novo("Sound", { SoundId = SOM_CLIQUE, Volume = 1 }, gui)
+
+musica.Loaded:Connect(function()
+	if musica.TimeLength <= 0 then
+		warn("[HUB 7W7] Musica carregou com duracao 0 (ID invalido ou sem permissao): " .. SOM_MUSICA)
+	end
+end)
+
+local function tocarClique()
+	clique.TimePosition = 0
+	clique:Play()
+end
+
+local function arrastavel(alca, alvo, aoToque)
+	local dedo, inicio, posInicial, moveu = nil, nil, nil, false
+	alca.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dedo, inicio, posInicial, moveu = i, i.Position, alvo.Position, false
+		end
+	end)
+	table.insert(conexoesTela, UserInputService.InputChanged:Connect(function(i)
+		if not dedo then return end
+		local mouse = dedo.UserInputType == Enum.UserInputType.MouseButton1
+			and i.UserInputType == Enum.UserInputType.MouseMovement
+		if i ~= dedo and not mouse then return end
+		local d = i.Position - inicio
+		if d.Magnitude > 8 then moveu = true end
+		if moveu then
+			alvo.Position = UDim2.new(posInicial.X.Scale, posInicial.X.Offset + d.X,
+				posInicial.Y.Scale, posInicial.Y.Offset + d.Y)
+		end
+	end))
+	table.insert(conexoesTela, UserInputService.InputEnded:Connect(function(i)
+		if not dedo then return end
+		local mouse = dedo.UserInputType == Enum.UserInputType.MouseButton1
+			and i.UserInputType == Enum.UserInputType.MouseButton1
+		if i ~= dedo and not mouse then return end
+		dedo = nil
+		if not moveu and aoToque then aoToque() end
+	end))
+end
+
+local janela = quadro(gui, 0, 0, 1032, 855, Color3.fromRGB(18, 19, 22), 0.08, 36)
+janela.Visible = false
+janela.Active = true
+local escalaJanela = novo("UIScale", {}, janela)
+
+local fundo = novo("ImageLabel", {
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	Image = IMG_FUNDO,
+	ImageTransparency = 0.55,
+	ScaleType = Enum.ScaleType.Crop,
+}, janela)
+canto(fundo, 36)
+
+local logo = novo("ImageLabel", {
+	Position = UDim2.new(0, 32, 0, 25),
+	Size = UDim2.new(0, 40, 0, 40),
+	BackgroundColor3 = Color3.new(0, 0, 0),
+	Image = IMG_LOGO,
+}, janela)
+canto(logo, 8)
+texto(janela, TITULO, 103, 19, 600, 32, 27)
+texto(janela, SUBTITULO, 103, 49, 600, 26, 22, Color3.fromRGB(205, 205, 212), Enum.Font.Gotham)
+local barra = botaoInvisivel(janela, 0, 0, 780, 88)
+arrastavel(barra, janela)
+
+traco(janela, 826, 46, 20, 0)
+local quadradinho = quadro(janela, 894, 34, 24, 24, BRANCO, 1, 6)
+novo("UIStroke", { Color = CINZA, Thickness = 3 }, quadradinho)
+traco(janela, 986, 46, 28, 45)
+traco(janela, 986, 46, 28, -45)
+
+local botaoMin = botaoInvisivel(janela, 798, 18, 56, 56)
+local botaoGrande = botaoInvisivel(janela, 878, 18, 56, 56)
+local botaoX = botaoInvisivel(janela, 958, 18, 56, 56)
+
+local busca = quadro(janela, 13, 92, 378, 70, Color3.fromRGB(16, 17, 20), 0.25, 18)
+anel(busca, 27, 21, 22)
+traco(busca, 52, 46, 12, 45)
+local campoBusca = novo("TextBox", {
+	Position = UDim2.new(0, 72, 0, 0),
+	Size = UDim2.new(1, -84, 1, 0),
+	BackgroundTransparency = 1,
+	Text = "",
+	PlaceholderText = "Search",
+	PlaceholderColor3 = CINZA,
+	TextColor3 = BRANCO,
+	TextSize = 26,
+	Font = Enum.Font.Gotham,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ClearTextOnFocus = false,
+}, busca)
+
+anel(janela, 37, 200, 22, Color3.fromRGB(165, 165, 172))
+texto(janela, "HUB 7W7 Functions", 81, 196, 260, 30, 22, Color3.fromRGB(190, 190, 198))
+local seta1 = traco(janela, 345, 211, 14, -40)
+local seta2 = traco(janela, 355, 211, 14, 40)
+local botaoSecao = botaoInvisivel(janela, 13, 186, 370, 50)
+
+local listaAbas = novo("ScrollingFrame", {
+	Position = UDim2.new(0, 13, 0, 240),
+	Size = UDim2.new(0, 361, 0, 394),
+	BackgroundColor3 = Color3.fromRGB(16, 17, 20),
+	BackgroundTransparency = 0.35,
+	ScrollBarThickness = 8,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	CanvasSize = UDim2.new(0, 0, 0, 0),
+}, janela)
+canto(listaAbas, 18)
+novo("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, listaAbas)
+quadro(janela, 386, 186, 4, 436, BRANCO, 0.85, 2)
+
+status = texto(janela, "Parado", 26, 650, 350, 90, 24, Color3.fromRGB(120, 230, 150), Enum.Font.GothamBold)
+status.TextWrapped = true
+
+local foto = novo("ImageLabel", {
+	Position = UDim2.new(0, 24, 0, 756),
+	Size = UDim2.new(0, 74, 0, 74),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 50),
+	Image = "rbxthumb://type=AvatarHeadShot&id=" .. player.UserId .. "&w=150&h=150",
+}, janela)
+canto(foto, 40)
+texto(janela, player.DisplayName, 124, 762, 260, 30, 26, BRANCO, Enum.Font.GothamBold)
+texto(janela, player.Name, 124, 794, 260, 28, 22, CINZA, Enum.Font.Gotham)
+
+local painel = quadro(janela, 404, 92, 614, 750, Color3.fromRGB(15, 16, 19), 0.16, 24)
+novo("UIStroke", { Color = Color3.fromRGB(255, 255, 255), Thickness = 1, Transparency = 0.88 }, painel)
+
+local abas = {}
+
+local function selecionar(escolhida)
+	for _, aba in ipairs(abas) do
+		local ativa = aba == escolhida
+		aba.botao.BackgroundColor3 = ativa and Color3.fromRGB(55, 58, 66) or Color3.fromRGB(16, 17, 20)
+		aba.botao.BackgroundTransparency = ativa and 0.25 or 0.45
+		aba.pagina.Visible = ativa
+	end
+end
+
+local function criarAba(nome, tituloAba)
+	local botao = novo("TextButton", {
+		Size = UDim2.new(1, 0, 0, 64),
+		BackgroundColor3 = Color3.fromRGB(16, 17, 20),
+		BackgroundTransparency = 0.45,
+		Text = "",
+		AutoButtonColor = false,
+		LayoutOrder = #abas + 1,
+	}, listaAbas)
+	canto(botao, 18)
+	anel(botao, 21, 20, 24, Color3.fromRGB(185, 185, 192))
+	quadro(botao, 30, 29, 6, 6, CINZA, 0, 3)
+	texto(botao, nome, 63, 0, 280, 64, 26)
+
+	local pagina = novo("ScrollingFrame", {
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		ScrollBarThickness = 8,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		Visible = false,
+	}, painel)
+	texto(pagina, tituloAba, 35, 40, 540, 30, 26, BRANCO, Enum.Font.GothamBold)
+	local cartao = quadro(pagina, 36, 90, 543, 0, Color3.fromRGB(20, 22, 26), 0.14, 32)
+	novo("UIStroke", { Color = Color3.fromRGB(255, 255, 255), Thickness = 1, Transparency = 0.9 }, cartao)
+
+	local aba = { busca = string.lower(nome), botao = botao, pagina = pagina, cartao = cartao, altura = 0 }
+	table.insert(abas, aba)
+	listaAbas.CanvasSize = UDim2.new(0, 0, 0, #abas * 74 - 10)
+
+	botao.Activated:Connect(function()
+		tocarClique()
+		selecionar(aba)
+	end)
+	return aba
+end
+
+local function reservar(aba, alturaLinha, palavra)
+	local y = aba.altura
+	aba.altura = y + alturaLinha
+	aba.cartao.Size = UDim2.new(0, 543, 0, aba.altura)
+	aba.pagina.CanvasSize = UDim2.new(0, 0, 0, 120 + aba.altura)
+	if y > 0 then
+		quadro(aba.cartao, 0, y, 543, 2, BRANCO, 0.88)
+	end
+	if palavra then aba.busca = aba.busca .. " " .. string.lower(palavra) end
+	return y
+end
+
+local function criarTitulo(aba, nome)
+	local y = reservar(aba, 70, nome)
+	local faixa = texto(aba.cartao, nome, 26, y + 18, 490, 36, 28, Color3.fromRGB(210, 165, 255),
+		Enum.Font.GothamBold)
+	faixa.TextXAlignment = Enum.TextXAlignment.Center
+end
+
+local function criarOpcao(aba, nome, descricao, aoMudar, corLigado, inicial)
+	local y = reservar(aba, 119, nome)
+	texto(aba.cartao, nome, 26, y + 24, 390, 32, 26, BRANCO, Enum.Font.GothamBold)
+	texto(aba.cartao, descricao, 26, y + 64, 390, 28, 22, DESCRICAO_COR, Enum.Font.Gotham)
+
+	local trilho = quadro(aba.cartao, 430, y + 19, 92, 42, APAGADO, 0, 21)
+	local bolinha = quadro(trilho, 3, 3, 56, 36, BRANCO, 0, 18)
+	local botao = botaoInvisivel(aba.cartao, 0, y, 543, 119)
+
+	local ligado = false
+	local function mostrar(v)
+		ligado = v
+		TweenService:Create(bolinha, TweenInfo.new(0.2), {
+			Position = UDim2.new(0, ligado and 33 or 3, 0, 3),
+		}):Play()
+		TweenService:Create(trilho, TweenInfo.new(0.2), {
+			BackgroundColor3 = ligado and (corLigado or VERDE) or APAGADO,
+		}):Play()
+	end
+	if inicial then mostrar(true) end
+	botao.Activated:Connect(function()
+		mostrar(not ligado)
+		tocarClique()
+		if aoMudar then
+			aoMudar(ligado)
+		end
+	end)
+	return mostrar
+end
+
+local function criarAcao(aba, nome, descricao, textoBotao, aoTocar, corBotao)
+	local y = reservar(aba, 119, nome)
+	texto(aba.cartao, nome, 26, y + 24, 350, 32, 26, BRANCO, Enum.Font.GothamBold)
+	local linhaDescricao = texto(aba.cartao, descricao, 26, y + 64, 360, 40, 21,
+		DESCRICAO_COR, Enum.Font.Gotham)
+	linhaDescricao.TextWrapped = true
+	local botao = novo("TextButton", {
+		Position = UDim2.new(0, 394, 0, y + 30),
+		Size = UDim2.new(0, 128, 0, 60),
+		BackgroundColor3 = corBotao or Color3.fromRGB(45, 110, 200),
+		Text = textoBotao,
+		TextColor3 = BRANCO,
+		TextSize = 24,
+		Font = Enum.Font.GothamBold,
+	}, aba.cartao)
+	canto(botao, 16)
+	botao.Activated:Connect(function()
+		tocarClique()
+		aoTocar()
+	end)
+	return botao, linhaDescricao
+end
+
+local function criarNumero(aba, nome, ler, gravar, passo, minimo, par, aoMudar)
+	local y = reservar(aba, 96, nome)
+	texto(aba.cartao, nome, 26, y + 32, 230, 32, 26, BRANCO, Enum.Font.GothamBold)
+	local function botaoSinal(x, sinal)
+		local b = novo("TextButton", {
+			Position = UDim2.new(0, x, 0, y + 18),
+			Size = UDim2.new(0, 62, 0, 60),
+			BackgroundColor3 = APAGADO,
+			Text = sinal,
+			TextColor3 = BRANCO,
+			TextSize = 34,
+			Font = Enum.Font.GothamBold,
+		}, aba.cartao)
+		canto(b, 16)
+		return b
+	end
+	local menos = botaoSinal(260, "-")
+	local campo = novo("TextBox", {
+		Position = UDim2.new(0, 332, 0, y + 18),
+		Size = UDim2.new(0, 118, 0, 60),
+		BackgroundColor3 = Color3.fromRGB(10, 12, 15),
+		Text = tostring(ler()),
+		TextColor3 = BRANCO,
+		TextSize = 28,
+		Font = Enum.Font.GothamBold,
+		ClearTextOnFocus = true,
+	}, aba.cartao)
+	canto(campo, 16)
+	local mais = botaoSinal(460, "+")
+
+	local function mudar(v)
+		v = math.floor(v)
+		if par then v = v + v % 2 end
+		gravar(math.floor(math.max(v, minimo)))
+		campo.Text = tostring(ler())
+		if aoMudar then aoMudar() end
+	end
+	menos.Activated:Connect(function() tocarClique() mudar(ler() - passo) end)
+	mais.Activated:Connect(function() tocarClique() mudar(ler() + passo) end)
+	campo.FocusLost:Connect(function()
+		local digitado = tonumber(string.match(campo.Text, "%d+"))
+		if digitado and digitado < 100000 then
+			mudar(digitado)
+		else
+			campo.Text = tostring(ler())
+		end
+	end)
+end
+
+-------------------- abas e opcoes --------------------
+local abaBloco = criarAba("Bloco", "Bloco guia")
+local abaCubo = criarAba("Cubo", "Cubo / casa")
+local abaTexturas = criarAba("Texturas", "Texturas")
+local abaCorredor = criarAba("Corredor", "Corredor")
+local abaBola = criarAba("Bola", "Bola")
+local abaPuxar = criarAba("Puxar", "Puxar itens de longe")
+local abaCombate = criarAba("Combate", "Combate (Bat / Crowbar)")
+local abaMartelo = criarAba("Martelo Dourado", "Martelo Dourado")
+do
+	local aba = criarAba("Inabitavel", "Construir no ar")
+	criarOpcao(aba, "Inabitavel", "Tudo no ar, sem apoio.", function(v)
+		ar.ligado, ar.pilha = v, 0
+		aviso(v and "Modo no ar ligado" or "Modo no chao")
+	end, Color3.fromRGB(60, 140, 220))
+	criarNumero(aba, "Altura no ar", function() return ar.altura end,
+		function(v) ar.altura = v end, 2, 0, false)
+end
+
+criarOpcao(abaBloco, "Bloco", "Bloco guia que segue o olhar.", ligarBloco)
+criarOpcao(abaBloco, "Paralisar", "O bloco fica parado.", function(v) paralisado = v end)
+local mostrarColoca
+mostrarColoca = criarOpcao(abaBloco, "Coloca", "Faz a madeira sozinho.", function(v)
+	ligarColoca(v)
+	if v and not colocaLigado then mostrarColoca(false) end
+end)
+criarNumero(abaBloco, "Velocidade", function() return velocidade end,
+	function(v) velocidade = v end, 1, 1, false)
+criarNumero(abaBloco, "Tamanho", function() return comprimento end,
+	function(v) comprimento = v end, 3, 3, false)
+
+local function secaoObra(aba, p, nome, campos)
+	local botao, info
+	local function textoInfo()
+		local quantas = p.total()
+		if quantas < 20000 then
+			quantas = #p.plano(Vector3.new(0, 0, 0), Vector3.new(0, 0, -1), 0)
+		end
+		local t = "Usa " .. math.floor(quantas) .. " madeiras"
+		if p == projetos.casa then
+			t = t .. ", porta na frente"
+			if p.janela then t = t .. ", com janela" end
+		end
+		if p == projetos.escada then
+			t = t .. ", " .. math.floor(math.deg(math.atan(p.altura / p.comprimento))) .. " graus"
+		end
+		if p == projetos.corredor then
+			t = t .. ", aberto nas pontas"
+		end
+		if p == projetos.bola then
+			t = t .. ", com entrada na frente"
+		end
+		return t
+	end
+	local function atualizar()
+		info.Text = textoInfo()
+		desenharPrevia(p)
+	end
+	p.atualizar = atualizar
+	botao, info = criarAcao(aba, nome, textoInfo(), "Criar", function()
+		if obra then
+			if obra.projeto == p then obra = nil else aviso("Espere a outra terminar") end
+			return
+		end
+		botao.Text = "Parar"
+		construir(p, function() botao.Text = "Criar" end)
+	end)
+	criarOpcao(aba, "👁 Previa", "Mostra onde vai ficar.", function(v)
+		p.previa = v
+		if v then desenharPrevia(p) else apagarPrevia(p) end
+	end, ROXO)
+	criarOpcao(aba, "Na frente", "Cria na sua frente, nao embaixo.", function(v)
+		p.frente = v
+		if p.previa then desenharPrevia(p) end
+	end, Color3.fromRGB(60, 140, 220))
+	criarNumero(aba, "Distancia", function() return p.frenteDist or 12 end,
+		function(v) p.frenteDist = v end, 2, 0, false, function()
+			if p.previa then desenharPrevia(p) end
+		end)
+	for _, c in ipairs(campos) do
+		local nomeCampo, chave, passo, minimo, par = c[1], c[2], c[3], c[4], c[5]
+		criarNumero(aba, nomeCampo, function() return p[chave] end, function(v) p[chave] = v end,
+			passo, minimo, par, atualizar)
+	end
+end
+
+secaoObra(abaCubo, projetos.casa, "Criar cubo", {
+	{"Largura", "largura", 4, 8, true},
+	{"Altura", "altura", 2, 8, true},
+	{"Grossura", "grossura", 1, 1, false},
+})
+
+criarOpcao(abaCubo, "Janela", "Faz janelas nas paredes da casa.", function(v)
+	projetos.casa.janela = v
+	projetos.casa.atualizar()
+end, nil, true)
+
+criarNumero(abaCubo, "Tamanho janela", function() return projetos.casa.janelaLargura end,
+	function(v) projetos.casa.janelaLargura = v; projetos.casa.janelaAltura = v end, 1, 2, false,
+	function() projetos.casa.atualizar() end)
+criarNumero(abaCubo, "Peitoril", function() return projetos.casa.janelaAlturaPe end,
+	function(v) projetos.casa.janelaAlturaPe = v end, 1, 1, false,
+	function() projetos.casa.atualizar() end)
+
+criarTitulo(abaTexturas, "PLATAFORMA")
+secaoObra(abaTexturas, projetos.plataforma, "Plataforma", {
+	{"Largura", "largura", 2, 4, true},
+	{"Camadas", "camadas", 1, 1, false},
+})
+
+criarTitulo(abaTexturas, "ESCADA")
+secaoObra(abaTexturas, projetos.escada, "Escada", {
+	{"Largura", "largura", 2, 2, true},
+	{"Altura", "altura", 2, 2, true},
+	{"Comprimento", "comprimento", 4, 4, true},
+	{"Camadas", "camadas", 1, 1, false},
+})
+
+secaoObra(abaCorredor, projetos.corredor, "Criar corredor", {
+	{"Largura", "largura", 2, 4, true},
+	{"Altura", "altura", 2, 4, true},
+	{"Comprimento", "comprimento", 4, 4, true},
+	{"Grossura", "grossura", 1, 1, false},
+	{"Chao", "chao", 1, 0, false},
+})
+criarOpcao(abaCorredor, "Teto", "Coloca cobertura no corredor.", function(v)
+	projetos.corredor.teto = v
+	projetos.corredor.atualizar()
+end, nil, true)
+
+secaoObra(abaBola, projetos.bola, "Coloca bola", {
+	{"Raio", "raio", 2, 4, true},
+	{"Grossura", "grossura", 1, 1, false},
+})
+criarNumero(abaBola, "Larg entrada", function() return projetos.bola.entradaLargura end,
+	function(v) projetos.bola.entradaLargura = math.max(2, v) end, 1, 2, false,
+	function() projetos.bola.atualizar() end)
+criarNumero(abaBola, "Alt entrada", function() return projetos.bola.entradaAltura end,
+	function(v) projetos.bola.entradaAltura = math.max(4, v) end, 1, 4, false,
+	function() projetos.bola.atualizar() end)
+
+-- ---- ABA PUXAR ----
+criarOpcao(abaPuxar, "Ir ate o item e voltar", "Vai ate o item longe e coleta.", function(v)
+	modoTP = v
+end, nil, true)
+criarNumero(abaPuxar, "Distancia Minima", function() return distanciaMinima end,
+	function(v) distanciaMinima = v end, 5, 5, false)
+
+for _, nomeItem in ipairs(ITENS_VERDES) do
+	criarAcao(abaPuxar, nomeItem, "Puxa/pega " .. nomeItem .. " longe.", "Pegar", function()
+		pegarItem(nomeItem)
+	end, Color3.fromRGB(40, 150, 70))
+end
+
+-- ---- ABA COMBATE ----
+criarOpcao(abaCombate, "Acelerar Animacao", "Acelera kick/swing em Bat e Crowbar.", function(v)
+	animEnabled = v
+	aviso(v and "Animacao acelerada: ON" or "Animacao acelerada: OFF")
+end)
+
+criarNumero(abaCombate, "Vel Animacao", function() return SPEED_MULTIPLIER end,
+	function(v) SPEED_MULTIPLIER = v end, 1, 1, false)
+
+criarOpcao(abaCombate, "Auto Attack", "Ataca automaticamente com Bat/Crowbar.", function(v)
+	autoEnabled = v
+	if v then
+		autoRunning = true
+		task.spawn(autoAttackLoop)
+		aviso("Auto Attack: ON")
+	else
+		autoRunning = false
+		aviso("Auto Attack: OFF")
+	end
+end)
+
+criarNumero(abaCombate, "Delay (x0.1s)", function() return math.max(1, math.floor(AUTO_ATTACK_DELAY * 10 + 0.5)) end,
+	function(v) AUTO_ATTACK_DELAY = math.max(0.05, v / 10) end, 1, 1, false)
+
+criarOpcao(abaCombate, "Hitbox (60 studs)", "Aumenta a hitbox de Bat e Crowbar.", function(v)
+	hitboxEnabled = v
+	if v then
+		local t = getArmaCombate()
+		if t then
+			toolCache = t
+			applyHitbox(t)
+		end
+		aviso("Hitbox (" .. HITBOX_SIZE .. " studs): ON")
+	else
+		restoreHitbox(getArmaCombate())
+		aviso("Hitbox: OFF")
+	end
+end)
+
+mostrarCd = criarOpcao(abaMartelo, "Sem cooldown", "Coloca mais rapido.", function(v)
+	semCd, cdDoScript = v, false
+	if not v then
+		restaurarEsperas()
+		restaurarMunicao()
+	end
+	aviso(v and "Modo rapido ligado" or "Modo normal")
+end, Color3.fromRGB(220, 170, 40))
+criarOpcao(abaMartelo, "Auto ao construir", "Liga o sem cooldown sozinho.", function(v)
+	autoCd = v
+end, nil, true)
+criarOpcao(abaMartelo, "Menos lag", "Madeiras sem sombra.", ligarMenosLag, nil, true)
+ligarMenosLag(true)
+criarAcao(abaMartelo, "Reescanear municao", "Procura a madeira no jogo.", "Scan", reescanear)
+local saida
+criarAcao(abaMartelo, "Diagnostico da arma", "Copia os dados do martelo.", "Ver", function()
+	local dados = diagnostico()
+	saida.Text = string.sub(dados, 1, 6000)
+	if setclipboard and pcall(setclipboard, dados) then aviso("Diagnostico copiado") end
+end)
+do
+	local y = reservar(abaMartelo, 320)
+	local rolagem = novo("ScrollingFrame", {
+		Position = UDim2.new(0, 20, 0, y + 16),
+		Size = UDim2.new(0, 503, 0, 290),
+		BackgroundColor3 = Color3.fromRGB(10, 12, 15),
+		ScrollBarThickness = 8,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, abaMartelo.cartao)
+	saida = novo("TextBox", {
+		Position = UDim2.new(0, 10, 0, 6),
+		Size = UDim2.new(1, -20, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Text = "Segure o martelo e toque em Ver",
+		TextColor3 = BRANCO,
+		TextSize = 20,
+		Font = Enum.Font.Code,
+		ClearTextOnFocus = false,
+		MultiLine = true,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+	}, rolagem)
+end
+
+selecionar(abaBloco)
+
+local secaoAberta = true
+
+botaoSecao.Activated:Connect(function()
+	secaoAberta = not secaoAberta
+	listaAbas.Visible = secaoAberta
+	seta1.Rotation = secaoAberta and -40 or 40
+	seta2.Rotation = secaoAberta and 40 or -40
+end)
+
+campoBusca:GetPropertyChangedSignal("Text"):Connect(function()
+	local procurado = string.lower(campoBusca.Text)
+	for _, aba in ipairs(abas) do
+		aba.botao.Visible = string.find(aba.busca, procurado, 1, true) ~= nil
+	end
+end)
+
+local botaoAbrir = novo("ImageButton", {
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(865 / 2340, 0, 0, 0),
+	Size = UDim2.new(0, 134, 0, 131),
+	BackgroundColor3 = Color3.fromRGB(45, 48, 58),
+	Image = IMG_BOTAO_ABRIR_FECHAR,
+	ZIndex = 10,
+}, gui)
+canto(botaoAbrir, 24)
+novo("UIStroke", { Color = Color3.fromRGB(65, 165, 255), Thickness = 3 }, botaoAbrir)
+local escalaBotao = novo("UIScale", {}, botaoAbrir)
+
+local aberta = false
+local telaGrande = false
+
+local function escalas()
+	local tela = gui.AbsoluteSize
+	local menor = math.min(tela.X / 2340, tela.Y / 1080)
+	local escala = menor
+	if telaGrande then
+		escala = math.min(tela.X / 1032, tela.Y / 855) * 0.96
+	end
+	return menor, escala
+end
+
+local function ajustar()
+	local menor, escala = escalas()
+	escalaBotao.Scale = menor
+	escalaJanela.Scale = escala
+	if telaGrande then
+		janela.AnchorPoint = Vector2.new(0.5, 0.5)
+		janela.Position = UDim2.new(0.5, 0, 0.5, 0)
+	else
+		janela.AnchorPoint = Vector2.new(0.5, 0)
+		janela.Position = UDim2.new(0.5, 0, 113 / 1080, 0)
+	end
+end
+
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(ajustar)
+ajustar()
+
+local tweenMusica = nil
+
+local function mudarVolume(volume, duracao)
+	if tweenMusica then
+		tweenMusica:Cancel()
+	end
+	tweenMusica = TweenService:Create(musica, TweenInfo.new(duracao), { Volume = volume })
+	tweenMusica:Play()
+	return tweenMusica
+end
+
+local function abrir()
+	aberta = true
+	janela.Visible = true
+	local _, escala = escalas()
+	escalaJanela.Scale = escala * 0.9
+	TweenService:Create(escalaJanela, TweenInfo.new(0.2), { Scale = escala }):Play()
+	if musica.IsPaused then
+		musica:Resume()
+	elseif not musica.IsPlaying then
+		musica:Play()
+	end
+	mudarVolume(VOLUME_MUSICA, 1)
+end
+
+local function fechar()
+	aberta = false
+	janela.Visible = false
+	local tween = mudarVolume(0, 2)
+	tween.Completed:Connect(function(estado)
+		if estado == Enum.PlaybackState.Completed and not aberta then
+			musica:Pause()
+		end
+	end)
+end
+
+botaoMin.Activated:Connect(function() tocarClique() fechar() end)
+botaoX.Activated:Connect(function() tocarClique() fechar() end)
+botaoGrande.Activated:Connect(function()
+	telaGrande = not telaGrande
+	ajustar()
+end)
+
+arrastavel(botaoAbrir, botaoAbrir, function()
+	tocarClique()
+	if aberta then fechar() else abrir() end
+end)
+
+env.ConstrutorLimpar = function()
+	obra = nil
+	autoRunning = false
+	autoEnabled = false
+	animEnabled = false
+	hitboxEnabled = false
+	restoreHitbox(getArmaCombate())
+	ligarColoca(false)
+	ligarBloco(false)
+	semCd = false
+	restaurarEsperas()
+	restaurarMunicao()
+	ligarMenosLag(false)
+	conexaoPrevia:Disconnect()
+	for _, p in pairs(projetos) do
+		p.previa = false
+		apagarPrevia(p)
+	end
+	for _, c in ipairs(conexoesTela) do c:Disconnect() end
+	conexaoCd:Disconnect()
+	if conexao then conexao:Disconnect() end
+	gui:Destroy()
+end
+_G.HubTestLimpar = env.ConstrutorLimpar
